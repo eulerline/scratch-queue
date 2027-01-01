@@ -1,0 +1,54 @@
+# Experiment 3, the routes not tried before: classic branch protection and GraphQL, read with the app's token.
+# The key comes from the environment "queue". Prints what the token can read and whether it can change it.
+name: read-protection
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: queue
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e
+        with:
+          app-id: ${{ vars.QUEUE_APP_ID }}
+          private-key: ${{ secrets.QUEUE_APP_KEY_ENV }}
+      - env:
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          JOB_TOKEN: ${{ github.token }}
+        run: |
+          R="https://api.github.com/repos/$GITHUB_REPOSITORY"
+          call() { # who method url [data]
+            local tok=$APP_TOKEN; [ "$1" = job ] && tok=$JOB_TOKEN
+            code=$(curl -sS -o body.json -w '%{http_code}' -X "$2" -H "Authorization: Bearer $tok" \
+              -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' ${4:+-d "$4"} "$3")
+          }
+          Q='query($o:String!,$n:String!){repository(owner:$o,name:$n){rulesets(first:10){nodes{name enforcement bypassActors(first:10){nodes{bypassMode organizationAdmin repositoryRoleName actor{__typename ... on App{slug}}}}}} branchProtectionRules(first:10){nodes{pattern isAdminEnforced restrictsPushes allowsForcePushes allowsDeletions pushAllowances(first:10){nodes{actor{__typename ... on App{slug} ... on User{login} ... on Team{slug}}}}}}}}'
+          for who in app job; do
+            echo "== as $who"
+            call "$who" GET "$R/rulesets"
+            id=$(jq -r 'if type=="array" then (.[0].id // empty) else empty end' body.json)
+            echo "list rulesets: $code"
+            if [ -n "$id" ]; then
+              call "$who" GET "$R/rulesets/$id"
+              echo "REST ruleset: $code $(jq -c 'if has("id") then {has_bypass_actors: has("bypass_actors"), bypass_actors, current_user_can_bypass} else .message end' body.json)"
+              name=$(jq -r '.name // empty' body.json)
+              call "$who" PUT "$R/rulesets/$id" "{\"name\":\"$name\"}"
+              echo "change ruleset (same name, no real change): $code $(jq -c '.message // "accepted"' body.json)"
+            fi
+            call "$who" POST "$R/rulesets" '{"name":"spike-write-probe","target":"branch","enforcement":"disabled","conditions":{"ref_name":{"include":["refs/heads/never-exists"],"exclude":[]}},"rules":[{"type":"deletion"}]}'
+            echo "create ruleset: $code $(jq -c '.message // {created: .id}' body.json)"
+            new=$(jq -r '.id // empty' body.json)
+            if [ "$code" = 201 ] && [ -n "$new" ]; then call "$who" DELETE "$R/rulesets/$new"; echo "probe ruleset removed again: $code"; fi
+            call "$who" GET "$R/branches/main/protection"
+            echo "classic protection: $code $(jq -c 'if has("url") then {enforce_admins: .enforce_admins.enabled, restrictions: (if .restrictions then {users: [.restrictions.users[].login], teams: [.restrictions.teams[].slug], apps: [.restrictions.apps[].slug]} else null end), allow_force_pushes: .allow_force_pushes.enabled, allow_deletions: .allow_deletions.enabled} else .message end' body.json)"
+            call "$who" POST "$R/branches/main/protection/enforce_admins"
+            echo "change classic protection (set enforce_admins, already set): $code $(jq -c '.message // "accepted"' body.json 2>/dev/null)"
+            call "$who" GET "$R/branches/main"
+            echo "branch summary: $code $(jq -c '{protected, protection: (.protection // null)}' body.json)"
+            owner=${GITHUB_REPOSITORY%/*}; name=${GITHUB_REPOSITORY#*/}
+            call "$who" POST "https://api.github.com/graphql" "$(jq -nc --arg q "$Q" --arg o "$owner" --arg n "$name" '{query:$q,variables:{o:$o,n:$n}}')"
+            echo "GraphQL: $code $(jq -c '{errors: ([.errors[]?.message] | if length==0 then null else . end), rulesets: [.data.repository.rulesets.nodes[]? | {name, bypassActors: (.bypassActors.nodes // null)}], branchProtectionRules: (.data.repository.branchProtectionRules.nodes // null)}' body.json)"
+          done
