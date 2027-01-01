@@ -1,0 +1,17 @@
+# Experiment 5: the built-in job token, with contents write, tries to update main.
+name: protect-probe
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: |
+          git config user.name job-token
+          git config user.email job-token@example.invalid
+          git commit -q --allow-empty -m "job token tries to update main"
+          if git push origin HEAD:refs/heads/main 2> push.err; then echo "RESULT: job token UPDATED main"; exit 1; fi
+          echo "RESULT: job token refused: $(tr '\n' ' ' < push.err | cut -c1-300)"

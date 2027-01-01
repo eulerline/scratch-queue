@@ -1,0 +1,65 @@
+# Experiments 4 to 6: a minimal queue run. Builds a candidate on top of main, pushes it,
+# then fast-forwards main to exactly that commit. A refused landing means main moved: start again.
+name: queue-run
+on:
+  workflow_dispatch:
+    inputs:
+      change:
+        description: id of the change to land
+        required: true
+        type: string
+      group:
+        description: none = every run on its own, serial = one workflow concurrency group
+        required: true
+        type: choice
+        options: [none, serial]
+      hold:
+        description: sleep between the candidate push and the landing (to be cancelled there)
+        required: false
+        type: boolean
+        default: false
+concurrency:
+  group: ${{ inputs.group == 'serial' && 'queue' || format('queue-{0}', github.run_id) }}
+  cancel-in-progress: false
+permissions: {}
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e
+        with:
+          app-id: ${{ vars.QUEUE_APP_ID }}
+          private-key: ${{ secrets.QUEUE_APP_PRIVATE_KEY }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          token: ${{ steps.app.outputs.token }}
+          fetch-depth: 0
+      - env:
+          CHANGE: ${{ inputs.change }}
+          HOLD: ${{ inputs.hold }}
+        run: |
+          set -euo pipefail
+          [[ $CHANGE =~ ^[a-z0-9-]+$ ]] || { echo "bad change id"; exit 64; }
+          git config user.name queue-spike
+          git config user.email queue-spike@example.invalid
+          for attempt in $(seq 1 40); do
+            git fetch -q origin main
+            git checkout -q --detach origin/main
+            if [ -e "changes/$CHANGE.txt" ]; then echo "already landed: $CHANGE"; exit 0; fi
+            mkdir -p changes
+            echo "change $CHANGE by run $GITHUB_RUN_ID attempt $attempt" > "changes/$CHANGE.txt"
+            git add changes
+            git commit -q -m "land change $CHANGE"
+            sha=$(git rev-parse HEAD)
+            git push -q origin "$sha:refs/heads/candidate/q-$CHANGE-$GITHUB_RUN_ID-$attempt"
+            echo "candidate $sha attempt $attempt"
+            if [ "$HOLD" = true ]; then echo "holding before landing"; sleep 240; fi
+            if git push -q origin "$sha:refs/heads/main" 2> push.err; then
+              echo "landed $CHANGE at $sha attempt $attempt"; exit 0
+            fi
+            echo "landing refused, main moved; retrying ($(tr '\n' ' ' < push.err | cut -c1-160))"
+            sleep $((RANDOM % 4))
+          done
+          echo "gave up after 40 attempts"; exit 1
