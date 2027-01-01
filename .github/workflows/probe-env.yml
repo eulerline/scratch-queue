@@ -12,5 +12,14 @@ jobs:
       - env:
           HAS_ENV_KEY: ${{ secrets.QUEUE_APP_KEY_ENV != '' }}
         run: |
-          echo "definition: main, job with the environment"
+          echo "definition: EDITED on a branch, job with the environment"
           echo "event=$GITHUB_EVENT_NAME ref=$GITHUB_REF actor=$GITHUB_ACTOR environment key available: $HAS_ENV_KEY"
+  no-env:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - env:
+          HAS_ENV_KEY: ${{ secrets.QUEUE_APP_KEY_ENV != '' }}
+        run: |
+          echo "definition: EDITED on a branch, job WITHOUT the environment"
+          echo "event=$GITHUB_EVENT_NAME ref=$GITHUB_REF environment key available: $HAS_ENV_KEY"
