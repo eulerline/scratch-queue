@@ -1,0 +1,16 @@
+# Experiment 1, the fix: the key as a secret of the environment "queue", which accepts only main.
+# Prints only true or false.
+name: probe-env
+on: [push, pull_request, workflow_dispatch]
+permissions: {}
+jobs:
+  with-env:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    environment: queue
+    steps:
+      - env:
+          HAS_ENV_KEY: ${{ secrets.QUEUE_APP_KEY_ENV != '' }}
+        run: |
+          echo "definition: main, job with the environment"
+          echo "event=$GITHUB_EVENT_NAME ref=$GITHUB_REF actor=$GITHUB_ACTOR environment key available: $HAS_ENV_KEY"
