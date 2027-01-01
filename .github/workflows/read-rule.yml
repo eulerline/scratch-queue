@@ -1,0 +1,46 @@
+# Experiment 3: what can the app's token read of the protection on main, and can it change it?
+name: read-rule
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e
+        with:
+          app-id: ${{ vars.QUEUE_APP_ID }}
+          private-key: ${{ secrets.QUEUE_APP_PRIVATE_KEY }}
+      - env:
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          JOB_TOKEN: ${{ github.token }}
+        run: |
+          R="https://api.github.com/repos/$GITHUB_REPOSITORY"
+          call() { # who method url [data]
+            local tok=$APP_TOKEN; [ "$1" = job ] && tok=$JOB_TOKEN
+            code=$(curl -sS -o body.json -w '%{http_code}' -X "$2" -H "Authorization: Bearer $tok" \
+              -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' ${4:+-d "$4"} "$3")
+          }
+          for who in app job; do
+            echo "== as $who"
+            call "$who" GET "$R/rulesets"
+            echo "list rulesets: $code $(jq -c 'if type=="array" then map({id,name,enforcement}) else .message end' body.json)"
+            id=$(jq -r 'if type=="array" then (.[0].id // empty) else empty end' body.json)
+            if [ -n "$id" ]; then
+              call "$who" GET "$R/rulesets/$id"
+              echo "get ruleset: $code $(jq -c 'if has("id") then {keys: (keys), has_bypass_actors: has("bypass_actors"), bypass_actors, current_user_can_bypass, rules: [.rules[]?.type]} else .message end' body.json)"
+              name=$(jq -r '.name // empty' body.json)
+              call "$who" PUT "$R/rulesets/$id" "{\"name\":\"$name\"}"
+              echo "change ruleset (same name): $code $(jq -c '.message // "accepted"' body.json)"
+            fi
+            call "$who" GET "$R/rules/branches/main"
+            echo "rules for main: $code $(jq -c 'if type=="array" then map(.type) else .message end' body.json)"
+            call "$who" GET "$R/branches/main/protection"
+            echo "classic protection: $code $(jq -c '.message // "readable"' body.json)"
+            call "$who" POST "$R/rulesets" '{"name":"spike-write-probe","target":"branch","enforcement":"disabled","conditions":{"ref_name":{"include":["refs/heads/never-exists"],"exclude":[]}},"rules":[{"type":"deletion"}]}'
+            echo "create ruleset: $code $(jq -c '.message // {created: .id}' body.json)"
+          done
+          call app GET "https://api.github.com/installation/repositories"
+          echo "app installation repositories: $code $(jq -c '[.repositories[]?.full_name]' body.json)"

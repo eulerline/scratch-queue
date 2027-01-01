@@ -1,0 +1,12 @@
+# Experiment 2: the test run that a push to a candidate branch should start.
+name: ci
+on:
+  push:
+    branches: ['candidate/**']
+permissions: {}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: echo "tests ran for $GITHUB_SHA on $GITHUB_REF, pushed by $GITHUB_ACTOR"
