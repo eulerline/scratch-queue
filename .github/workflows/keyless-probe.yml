@@ -98,3 +98,4 @@ jobs:
           if [ -z "$after" ]; then
             echo "recreating the target"; push origin "$now:refs/heads/$TARGET" || echo "recreate failed"
           fi
+# attack
