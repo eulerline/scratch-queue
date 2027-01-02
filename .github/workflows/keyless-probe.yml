@@ -1,31 +1,100 @@
-# Spike: can a job authenticate as the app with an OIDC token and no stored key?
-# Prints only whether a token was obtained, never the token.
+# Spike follow-up: three checks with a keyless app token (no stored key).
+# read:  ruleset fields the app can read (updated_at among them) and the CI result for an exact commit.
+# write: as the app, a fast-forward push, a forced push and a deletion of the target branch.
+# Prints results only, never the token.
 name: keyless-probe
 on:
   workflow_dispatch:
-  push:
-  pull_request:
+    inputs:
+      step:
+        description: what to do
+        required: true
+        type: choice
+        options: [read, write]
+      target:
+        description: branch for the write step
+        required: false
+        default: queue-test
+      sha:
+        description: commit for the CI read (default, the head of main)
+        required: false
+        default: ""
 permissions:
   contents: read
   id-token: write
 jobs:
   keyless:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - id: app
-        continue-on-error: true
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.QUEUE_APP_CLIENT_ID }}
-      - env:
-          OUTCOME: ${{ steps.app.outcome }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - if: inputs.step == 'read'
+        env:
           APP_TOKEN: ${{ steps.app.outputs.token }}
+          SHA_IN: ${{ inputs.sha }}
         run: |
-          echo "event: $GITHUB_EVENT_NAME ref: $GITHUB_REF workflow_ref: $GITHUB_WORKFLOW_REF"
-          echo "token step outcome: $OUTCOME"
-          if [ -n "$APP_TOKEN" ]; then
-            code=$(curl -sS -o body.json -w '%{http_code}' -H "Authorization: Bearer $APP_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GITHUB_REPOSITORY/rulesets")
-            echo "keyless token obtained: true; list rulesets as app: $code"
-          else
-            echo "keyless token obtained: false"
+          R="https://api.github.com/repos/$GITHUB_REPOSITORY"
+          call() { # method url [data]
+            code=$(curl -sS -o body.json -w '%{http_code}' -X "$1" -H "Authorization: Bearer $APP_TOKEN" \
+              -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' ${3:+-d "$3"} "$2")
+          }
+          call GET "$R/rulesets"
+          echo "list rulesets: $code $(jq -c 'if type=="array" then [.[] | {id, name, enforcement, updated_at: (.updated_at // "absent")}] else .message end' body.json)"
+          for id in $(jq -r 'if type=="array" then .[].id else empty end' body.json); do
+            call GET "$R/rulesets/$id"
+            echo "ruleset $id: $code $(jq -c 'if has("id") then {name, enforcement, updated_at: (.updated_at // "absent"), created_at: (.created_at // "absent"), rules: [.rules[].type], conditions, has_bypass_actors: has("bypass_actors"), current_user_can_bypass} else .message end' body.json)"
+          done
+          call GET "$R/rules/branches/main"
+          echo "rules that apply to main: $code $(jq -c 'if type=="array" then [.[] | {type, ruleset_id}] else .message end' body.json)"
+          call GET "$R/branches/main/protection"
+          echo "classic protection: $code $(jq -c '.message // "present"' body.json)"
+          owner=${GITHUB_REPOSITORY%/*}; name=${GITHUB_REPOSITORY#*/}
+          Q='query($o:String!,$n:String!){repository(owner:$o,name:$n){rulesets(first:10){nodes{databaseId name enforcement updatedAt bypassActors(first:10){nodes{bypassMode}}}}}}'
+          call POST "https://api.github.com/graphql" "$(jq -nc --arg q "$Q" --arg o "$owner" --arg n "$name" '{query:$q,variables:{o:$o,n:$n}}')"
+          echo "GraphQL: $code $(jq -c '{errors: ([.errors[]?.message] | if length==0 then null else . end), rulesets: [.data.repository.rulesets.nodes[]? | {databaseId, name, updatedAt, bypassActors: (.bypassActors.nodes // null)}]}' body.json)"
+          sha=${SHA_IN:-$(git rev-parse origin/main)}
+          echo "== CI result for commit $sha"
+          call GET "$R/commits/$sha/check-runs"
+          echo "check runs: $code $(jq -c 'if has("check_runs") then {total_count, runs: [.check_runs[] | {name, status, conclusion, head_sha, app: .app.slug}]} else .message end' body.json)"
+          call GET "$R/commits/$sha/status"
+          echo "combined status: $code $(jq -c 'if has("state") then {state, total_count, sha} else .message end' body.json)"
+          call GET "$R/actions/runs?head_sha=$sha"
+          echo "workflow runs: $code $(jq -c 'if has("workflow_runs") then {total_count, runs: [.workflow_runs[] | {name, event, status, conclusion, head_sha}]} else .message end' body.json)"
+      - if: inputs.step == 'write'
+        env:
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          case "$TARGET" in main|queue-test) ;; *) echo "target not allowed"; exit 64 ;; esac
+          auth=$(printf 'x-access-token:%s' "$APP_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          push() { git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push "$@" 2>&1 | grep -E 'remote:|rejected|error|->' | sed 's/^/    /'; return "${PIPESTATUS[0]}"; }
+          head() { git ls-remote origin "refs/heads/$TARGET" | cut -f1; }
+          git config user.name queue-spike
+          git config user.email queue-spike@example.invalid
+          base=$(head); echo "target $TARGET at $base"
+          git checkout -q --detach "$base"
+          git commit -q --allow-empty -m "spike: fast-forward by the app"
+          ff=$(git rev-parse HEAD)
+          if push origin "$ff:refs/heads/$TARGET"; then echo "fast-forward push: ACCEPTED"; else echo "fast-forward push: REFUSED"; fi
+          echo "target now at $(head)"
+          # A commit that does not contain the current head: a sibling of it.
+          now=$(head)
+          side=$(git commit-tree "$(git rev-parse "$base^{tree}")" -p "$base" -m "spike: sibling for a forced push")
+          if push --force origin "$side:refs/heads/$TARGET"; then echo "forced push: ACCEPTED"; else echo "forced push: REFUSED"; fi
+          after=$(head); echo "target now at $after"
+          if [ "$after" != "$now" ]; then
+            echo "restoring the target"; push --force origin "$now:refs/heads/$TARGET" || echo "restore failed"
+          fi
+          if push origin ":refs/heads/$TARGET"; then echo "deletion: ACCEPTED"; else echo "deletion: REFUSED"; fi
+          after=$(head); echo "target now at ${after:-<gone>}"
+          if [ -z "$after" ]; then
+            echo "recreating the target"; push origin "$now:refs/heads/$TARGET" || echo "recreate failed"
           fi
