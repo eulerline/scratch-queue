@@ -1,0 +1,31 @@
+# Spike: can a job authenticate as the app with an OIDC token and no stored key?
+# Prints only whether a token was obtained, never the token.
+name: keyless-probe
+on:
+  workflow_dispatch:
+  push:
+  pull_request:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  keyless:
+    runs-on: ubuntu-latest
+    steps:
+      - id: app
+        continue-on-error: true
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.QUEUE_APP_CLIENT_ID }}
+      - env:
+          OUTCOME: ${{ steps.app.outcome }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          echo "event: $GITHUB_EVENT_NAME ref: $GITHUB_REF workflow_ref: $GITHUB_WORKFLOW_REF"
+          echo "token step outcome: $OUTCOME"
+          if [ -n "$APP_TOKEN" ]; then
+            code=$(curl -sS -o body.json -w '%{http_code}' -H "Authorization: Bearer $APP_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GITHUB_REPOSITORY/rulesets")
+            echo "keyless token obtained: true; list rulesets as app: $code"
+          else
+            echo "keyless token obtained: false"
+          fi
